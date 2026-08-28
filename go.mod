@@ -1,4 +1,4 @@
-module github.com/xtaci/kcp-go/v5
+module github.com/sandwich-go/kcp-go
 
 require (
 	github.com/klauspost/reedsolomon v1.12.0

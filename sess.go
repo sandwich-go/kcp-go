@@ -13,6 +13,7 @@ import (
 	"hash/crc32"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,8 +47,17 @@ const (
 
 var (
 	errInvalidOperation = errors.New("invalid operation")
-	errTimeout          = errors.New("timeout")
+	errTimeout          = timeoutError{}
 )
+
+// timeoutError preserves the historical error text while satisfying the
+// deadline error contract expected from net.Conn implementations.
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+func (timeoutError) Unwrap() error   { return os.ErrDeadlineExceeded }
 
 var (
 	// a system-wide packet buffer shared among sending, receiving and FEC
@@ -81,13 +91,13 @@ type (
 		fecEncoder *fecEncoder
 
 		// settings
-		remote     net.Addr  // remote peer address
-		rd         time.Time // read deadline
-		wd         time.Time // write deadline
-		headerSize int       // the header size additional to a KCP frame
-		ackNoDelay bool      // send ack immediately for each incoming packet(testing purpose)
-		writeDelay bool      // delay kcp.flush() for Write() for bulk transfer
-		dup        int       // duplicate udp packets(testing purpose)
+		remote     net.Addr     // remote peer address
+		rd         atomic.Value // read deadline (time.Time)
+		wd         atomic.Value // write deadline (time.Time)
+		headerSize int          // the header size additional to a KCP frame
+		ackNoDelay bool         // send ack immediately for each incoming packet(testing purpose)
+		writeDelay bool         // delay kcp.flush() for Write() for bulk transfer
+		dup        int          // duplicate udp packets(testing purpose)
 
 		// notifications
 		die          chan struct{} // notify current session has Closed
@@ -215,14 +225,12 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 // Read implements net.Conn
 func (s *UDPSession) Read(b []byte) (n int, err error) {
 	var timeout *time.Timer
-	// deadline for current reading operation
 	var c <-chan time.Time
-	if !s.rd.IsZero() {
-		delay := time.Until(s.rd)
-		timeout = time.NewTimer(delay)
-		c = timeout.C
-		defer timeout.Stop()
-	}
+	defer func() { stopAndDrainTimer(timeout) }()
+
+RESET_READ_TIMER:
+	deadline, _ := s.rd.Load().(time.Time)
+	timeout, c = resetDeadlineTimer(timeout, deadline)
 
 	for {
 		s.mu.Lock()
@@ -262,6 +270,7 @@ func (s *UDPSession) Read(b []byte) (n int, err error) {
 		// wait for read event or timeout or error
 		select {
 		case <-s.chReadEvent:
+			goto RESET_READ_TIMER
 		case <-c:
 			return 0, errors.WithStack(errTimeout)
 		case <-s.chSocketReadError:
@@ -272,6 +281,29 @@ func (s *UDPSession) Read(b []byte) (n int, err error) {
 	}
 }
 
+func resetDeadlineTimer(timer *time.Timer, deadline time.Time) (*time.Timer, <-chan time.Time) {
+	stopAndDrainTimer(timer)
+	if deadline.IsZero() {
+		return timer, nil
+	}
+	if timer == nil {
+		timer = time.NewTimer(time.Until(deadline))
+	} else {
+		timer.Reset(time.Until(deadline))
+	}
+	return timer, timer.C
+}
+
+func stopAndDrainTimer(timer *time.Timer) {
+	if timer == nil || timer.Stop() {
+		return
+	}
+	select {
+	case <-timer.C:
+	default:
+	}
+}
+
 // Write implements net.Conn
 func (s *UDPSession) Write(b []byte) (n int, err error) { return s.WriteBuffers([][]byte{b}) }
 
@@ -279,12 +311,11 @@ func (s *UDPSession) Write(b []byte) (n int, err error) { return s.WriteBuffers(
 func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 	var timeout *time.Timer
 	var c <-chan time.Time
-	if !s.wd.IsZero() {
-		delay := time.Until(s.wd)
-		timeout = time.NewTimer(delay)
-		c = timeout.C
-		defer timeout.Stop()
-	}
+	defer func() { stopAndDrainTimer(timeout) }()
+
+RESET_WRITE_TIMER:
+	deadline, _ := s.wd.Load().(time.Time)
+	timeout, c = resetDeadlineTimer(timeout, deadline)
 
 	for {
 		select {
@@ -327,6 +358,7 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 
 		select {
 		case <-s.chWriteEvent:
+			goto RESET_WRITE_TIMER
 		case <-c:
 			return 0, errors.WithStack(errTimeout)
 		case <-s.chSocketWriteError:
@@ -393,10 +425,8 @@ func (s *UDPSession) RemoteAddr() net.Addr { return s.remote }
 
 // SetDeadline sets the deadline associated with the listener. A zero time value disables the deadline.
 func (s *UDPSession) SetDeadline(t time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rd = t
-	s.wd = t
+	s.rd.Store(t)
+	s.wd.Store(t)
 	s.notifyReadEvent()
 	s.notifyWriteEvent()
 	return nil
@@ -404,18 +434,14 @@ func (s *UDPSession) SetDeadline(t time.Time) error {
 
 // SetReadDeadline implements the Conn SetReadDeadline method.
 func (s *UDPSession) SetReadDeadline(t time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rd = t
+	s.rd.Store(t)
 	s.notifyReadEvent()
 	return nil
 }
 
 // SetWriteDeadline implements the Conn SetWriteDeadline method.
 func (s *UDPSession) SetWriteDeadline(t time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.wd = t
+	s.wd.Store(t)
 	s.notifyWriteEvent()
 	return nil
 }
