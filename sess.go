@@ -566,6 +566,8 @@ func (s *UDPSession) SetWriteBuffer(bytes int) error {
 }
 
 // SetKeepAlive configures heartbeats and the inbound inactivity timeout.
+// interval is the initial inbound quiet period before sending a window probe.
+// While no packets arrive, probes retry every interval clamped to [1ms, 1s].
 // sendSide selects client (0), server (1), or both (2). Enabling does not reset
 // the activity timestamp already recorded by KCP.
 func (s *UDPSession) SetKeepAlive(enable bool, interval, idle time.Duration, sendSide int32) {
@@ -642,7 +644,11 @@ func (s *UDPSession) update() {
 			return
 		default:
 		}
-		interval := s.kcp.flush(false)
+		interval := time.Duration(s.kcp.flush(false)) * time.Millisecond
+		if s.keepAliveEnable {
+			// Keep the existing scheduler responsive even with a slow KCP tick.
+			interval = min(interval, keepAliveRetryInterval(s.keepAliveInterval))
+		}
 		waitsnd := s.kcp.WaitSnd()
 		if waitsnd < int(s.kcp.snd_wnd) && waitsnd < int(s.kcp.rmt_wnd) {
 			s.notifyWriteEvent()
@@ -650,7 +656,7 @@ func (s *UDPSession) update() {
 		s.uncork()
 		s.mu.Unlock()
 		// self-synchronized timed scheduling
-		SystemTimedSched.Put(s.update, timeNow.Add(time.Duration(interval)*time.Millisecond))
+		SystemTimedSched.Put(s.update, timeNow.Add(interval))
 	}
 }
 
@@ -845,13 +851,17 @@ func (s *UDPSession) updateKeepAlive(timeNow time.Time) bool {
 		(!client && s.keepAliveSide == keepAliveServerSend)
 
 	lastSendKeepAlive := s.keepAliveLastSent
-	if sd && timeNow.After(lastActive.Add(s.keepAliveInterval)) && timeNow.After(lastSendKeepAlive.Add(s.keepAliveInterval)) {
+	if sd && !timeNow.Before(lastActive.Add(s.keepAliveInterval)) && !timeNow.Before(lastSendKeepAlive.Add(keepAliveRetryInterval(s.keepAliveInterval))) {
 		s.kcp.SendKeepAlive()
 		s.keepAliveLastSent = timeNow
 	}
 	s.mu.Unlock()
 
 	return true
+}
+
+func keepAliveRetryInterval(interval time.Duration) time.Duration {
+	return max(time.Millisecond, min(interval, time.Second))
 }
 
 type (

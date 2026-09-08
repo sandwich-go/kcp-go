@@ -73,8 +73,8 @@ func TestKeepAliveSendSide(t *testing.T) {
 				}
 				wantSend := side == keepAliveBothSend ||
 					(role.client && side == keepAliveClientSend) || (!role.client && side == keepAliveServerSend)
-				if sent := len(session.kcp.keep_alive_queue) == 1; sent != wantSend {
-					t.Fatalf("heartbeat queued = %v, want %v", sent, wantSend)
+				if sent := session.kcp.probe&IKCP_ASK_SEND != 0; sent != wantSend {
+					t.Fatalf("heartbeat probe pending = %v, want %v", sent, wantSend)
 				}
 				if wantSend && !session.keepAliveLastSent.Equal(now) {
 					t.Fatal("heartbeat did not advance last-sent time")
@@ -97,7 +97,7 @@ func TestKeepAliveWaitsForActivityAndSendIntervals(t *testing.T) {
 			} else {
 				session.keepAliveLastSent = now
 			}
-			if !session.updateKeepAlive(now) || len(session.kcp.keep_alive_queue) != 0 {
+			if !session.updateKeepAlive(now) || session.kcp.probe&IKCP_ASK_SEND != 0 {
 				t.Fatal("keepalive should wait for both intervals without closing")
 			}
 		})
@@ -109,7 +109,7 @@ func TestKeepAliveDisabledDoesNotSendOrClose(t *testing.T) {
 	session.SetKeepAlive(true, time.Second, 40*time.Second, keepAliveBothSend)
 	session.SetKeepAlive(false, time.Second, 40*time.Second, keepAliveBothSend)
 	session.kcp.lastest_active = time.Now().Add(-time.Hour)
-	if !session.updateKeepAlive(time.Now()) || len(session.kcp.keep_alive_queue) != 0 {
+	if !session.updateKeepAlive(time.Now()) || session.kcp.probe&IKCP_ASK_SEND != 0 {
 		t.Fatal("disabled keepalive sent a heartbeat or closed the session")
 	}
 	if session.kcp.enable_keep_alive {
@@ -157,7 +157,7 @@ func TestKeepAliveDoesNotQueueAfterClose(t *testing.T) {
 	if session.updateKeepAlive(now) {
 		t.Fatal("closed session was accepted for another update")
 	}
-	if len(session.kcp.keep_alive_queue) != 0 {
+	if session.kcp.probe&IKCP_ASK_SEND != 0 {
 		t.Fatal("closed session queued a new heartbeat")
 	}
 }

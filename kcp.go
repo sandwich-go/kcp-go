@@ -147,7 +147,6 @@ type KCP struct {
 	nocwnd, stream                         int32     // 是否关闭拥塞控制，流模式标志
 	snd_queue                              []segment // 发送队列
 	rcv_queue                              []segment // 接收队列
-	keep_alive_queue                       []segment // 保活队列
 	snd_buf                                []segment // 发送缓冲区
 	rcv_buf                                []segment // 接收缓冲区
 
@@ -374,12 +373,10 @@ func (kcp *KCP) Send(buffer []byte) int {
 	return 0
 }
 
-// SendKeepAlive 发送心跳
+// SendKeepAlive requests a native window probe without adding application data
+// or consuming a data sequence number. The next regular flush sends the WASK.
 func (kcp *KCP) SendKeepAlive() {
-	if len(kcp.keep_alive_queue) != 0 {
-		return
-	}
-	kcp.keep_alive_queue = append(kcp.keep_alive_queue, kcp.newSegment(0))
+	kcp.probe |= IKCP_ASK_SEND
 }
 
 func (kcp *KCP) update_ack(rtt int32) {
@@ -792,19 +789,6 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 	}
 	if newSegsCount > 0 {
 		kcp.snd_queue = kcp.remove_front(kcp.snd_queue, newSegsCount)
-	}
-
-	if len(kcp.keep_alive_queue) != 0 {
-		if _itimediff(kcp.snd_nxt, kcp.snd_una+cwnd) < 0 {
-			newseg := kcp.keep_alive_queue[0]
-
-			kcp.keep_alive_queue = nil
-			newseg.conv = kcp.conv
-			newseg.cmd = IKCP_CMD_PUSH
-			newseg.sn = kcp.snd_nxt
-			kcp.snd_buf = append(kcp.snd_buf, newseg)
-			kcp.snd_nxt++
-		}
 	}
 
 	// calculate resent
