@@ -121,7 +121,7 @@ type (
 		xconn           batchConn // for x/net
 		xconnWriteError error
 
-		// keep alive
+		// keep alive, protected by mu together with KCP activity state
 		keepAliveEnable   bool
 		keepAliveInterval time.Duration
 		keepAliveIdle     time.Duration
@@ -565,12 +565,15 @@ func (s *UDPSession) SetWriteBuffer(bytes int) error {
 	return errInvalidOperation
 }
 
+// SetKeepAlive configures heartbeats and the inbound inactivity timeout.
+// sendSide selects client (0), server (1), or both (2). Enabling does not reset
+// the activity timestamp already recorded by KCP.
 func (s *UDPSession) SetKeepAlive(enable bool, interval, idle time.Duration, sendSide int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.keepAliveEnable = enable
 	s.keepAliveInterval = interval
-	s.keepAliveInterval = idle
+	s.keepAliveIdle = idle
 	s.keepAliveSide = sendSide
 	s.kcp.SetKeepAlive(enable)
 }
@@ -633,6 +636,12 @@ func (s *UDPSession) update() {
 			return
 		}
 		s.mu.Lock()
+		select {
+		case <-s.die:
+			s.mu.Unlock()
+			return
+		default:
+		}
 		interval := s.kcp.flush(false)
 		waitsnd := s.kcp.WaitSnd()
 		if waitsnd < int(s.kcp.snd_wnd) && waitsnd < int(s.kcp.rmt_wnd) {
@@ -810,29 +819,37 @@ func (s *UDPSession) kcpInput(data []byte) {
 }
 
 func (s *UDPSession) updateKeepAlive(timeNow time.Time) bool {
+	s.mu.Lock()
+	select {
+	case <-s.die:
+		s.mu.Unlock()
+		return false
+	default:
+	}
 	if !s.keepAliveEnable {
+		s.mu.Unlock()
 		return true
 	}
 
 	lastActive := s.kcp.LatestActive()
 	if timeNow.After(lastActive.Add(s.keepAliveIdle)) {
 		// 超过idle时间未有包到达, 断开连接，通知上层
+		// Close acquires mu to flush and release KCP state.
+		s.mu.Unlock()
 		_ = s.Close()
 		return false
 	}
 
-	sd := (s.keepAliveSide == keepAliveBothSend) || (s.ownConn && s.keepAliveIdle == keepAliveClientSend) ||
-		(!s.ownConn && s.keepAliveIdle == keepAliveServerSend)
+	client := s.l == nil // Socket ownership is independent of the session role.
+	sd := (s.keepAliveSide == keepAliveBothSend) || (client && s.keepAliveSide == keepAliveClientSend) ||
+		(!client && s.keepAliveSide == keepAliveServerSend)
 
 	lastSendKeepAlive := s.keepAliveLastSent
 	if sd && timeNow.After(lastActive.Add(s.keepAliveInterval)) && timeNow.After(lastSendKeepAlive.Add(s.keepAliveInterval)) {
-
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
 		s.kcp.SendKeepAlive()
 		s.keepAliveLastSent = timeNow
 	}
+	s.mu.Unlock()
 
 	return true
 }
