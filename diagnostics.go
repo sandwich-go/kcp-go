@@ -1,0 +1,129 @@
+package kcp
+
+import (
+	"context"
+	"encoding/binary"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+// SetDiagnosticHandler enables metadata-only transport diagnostics for new
+// sessions. Install before accepting traffic. A nil handler disables diagnostics.
+// Handler.Enabled may implement a dynamic switch. Handler methods must not call
+// back into the listener/session: events can be emitted under protocol locks.
+// Hot events are limited to one per reason per second per session (listener
+// rejections share a listener limit); the next event includes suppressed count.
+func (l *Listener) SetDiagnosticHandler(h slog.Handler) {
+	if h == nil {
+		l.diagnostics.Store(nil)
+		return
+	}
+	l.diagnostics.Store(newDiagnosticState(h))
+}
+
+type diagnosticLimit struct {
+	at         time.Time
+	suppressed uint64
+}
+type diagnosticState struct {
+	handler slog.Handler
+	mu      sync.Mutex
+	limits  map[string]diagnosticLimit
+}
+
+func newDiagnosticState(h slog.Handler) *diagnosticState {
+	return &diagnosticState{handler: h, limits: make(map[string]diagnosticLimit)}
+}
+func (d *diagnosticState) enabled() bool {
+	return d != nil && d.handler.Enabled(context.Background(), slog.LevelInfo)
+}
+
+// prepare reserves a log slot before any protocol snapshot/address formatting.
+func (d *diagnosticState) prepare(reason string) (slog.Record, bool) {
+	if !d.enabled() {
+		return slog.Record{}, false
+	}
+	now := time.Now()
+	var suppressed uint64
+	if reason != "session_created" && reason != "session_closed" && reason != "keepalive_idle_timeout" {
+		d.mu.Lock()
+		slot := d.limits[reason]
+		if !slot.at.IsZero() && now.Sub(slot.at) < time.Second {
+			slot.suppressed++
+			d.limits[reason] = slot
+			d.mu.Unlock()
+			return slog.Record{}, false
+		}
+		suppressed = slot.suppressed
+		d.limits[reason] = diagnosticLimit{at: now}
+		d.mu.Unlock()
+	}
+	r := slog.NewRecord(now, slog.LevelInfo, "kcp diagnostic", 0)
+	r.AddAttrs(slog.String("reason", reason), slog.Uint64("suppressed", suppressed))
+	return r, true
+}
+func (d *diagnosticState) emit(reason string, attrs ...slog.Attr) {
+	if r, ok := d.prepare(reason); ok {
+		d.handle(r, attrs...)
+	}
+}
+func (d *diagnosticState) handle(r slog.Record, attrs ...slog.Attr) {
+	r.AddAttrs(attrs...)
+	_ = d.handler.Handle(context.Background(), r)
+}
+
+// diagnosticLocked snapshots protocol state while the caller holds s.mu.
+func (s *UDPSession) diagnosticLocked(reason string, attrs ...slog.Attr) {
+	r, ok := s.diagnostics.prepare(reason)
+	if !ok {
+		return
+	}
+	s.diagnosticRecordLocked(reason, r, attrs...)
+}
+func (s *UDPSession) diagnosticRecordLocked(reason string, r slog.Record, attrs ...slog.Attr) {
+	fields := []slog.Attr{slog.Int("mtu", int(s.kcp.mtu)), slog.Bool("stream_mode", s.kcp.stream != 0), slog.Uint64("snd_wnd", uint64(s.kcp.snd_wnd)), slog.Uint64("conv", uint64(s.kcp.conv)), slog.Uint64("rcv_nxt", uint64(s.kcp.rcv_nxt)), slog.Uint64("rcv_wnd", uint64(s.kcp.rcv_wnd)), slog.Uint64("snd_una", uint64(s.kcp.snd_una)), slog.Uint64("snd_nxt", uint64(s.kcp.snd_nxt)), slog.Uint64("rmt_wnd", uint64(s.kcp.rmt_wnd)), slog.Int("receive_buffer", len(s.kcp.rcv_buf)), slog.Int("receive_queue", len(s.kcp.rcv_queue)), slog.Int("send_pending", s.kcp.WaitSnd()), slog.Time("last_inbound_at", s.kcp.LatestActive()), slog.Time("last_probe_scheduled_at", s.keepAliveLastSent)}
+	if s.remote != nil {
+		fields = append(fields, slog.String("remote", s.remote.String()))
+	}
+	if s.conn != nil {
+		fields = append(fields, slog.String("local", s.conn.LocalAddr().String()))
+	}
+	if reason == "session_closed" {
+		s.diagnostics.mu.Lock()
+		counts := make(map[string]uint64)
+		for key, limit := range s.diagnostics.limits {
+			if limit.suppressed > 0 {
+				counts[key] = limit.suppressed
+			}
+		}
+		s.diagnostics.mu.Unlock()
+		fields = append(fields, slog.Any("pending_suppressed", counts))
+	}
+	s.diagnostics.handle(r, append(fields, attrs...)...)
+}
+func (s *UDPSession) diagnosticSegmentLocked(reason string, sn uint32) {
+	if r, ok := s.diagnostics.prepare(reason); ok {
+		s.diagnosticRecordLocked(reason, r, slog.Uint64("sn", uint64(sn)))
+	}
+}
+func (kcp *KCP) diagnosticInput(reason string, sn uint32) {
+	if kcp.diagnostic != nil {
+		kcp.diagnostic(reason, sn)
+	}
+}
+func (s *UDPSession) diagnosticInput(data []byte, regular bool) int {
+	ret := s.kcp.Input(data, regular, s.ackNoDelay)
+	reason := "packet_input"
+	if ret != 0 {
+		reason = "input_error"
+	}
+	if r, ok := s.diagnostics.prepare(reason); ok {
+		attrs := []slog.Attr{slog.Int("input_result", ret), slog.Int("packet_bytes", len(data)), slog.Bool("regular", regular)}
+		if len(data) >= IKCP_OVERHEAD {
+			attrs = append(attrs, slog.Uint64("packet_conv", uint64(binary.LittleEndian.Uint32(data))), slog.Uint64("sn", uint64(binary.LittleEndian.Uint32(data[12:]))), slog.Uint64("una", uint64(binary.LittleEndian.Uint32(data[16:]))), slog.Int("cmd", int(data[4])), slog.Int("frg", int(data[5])), slog.Int("packet_wnd", int(binary.LittleEndian.Uint16(data[6:]))), slog.Uint64("declared_body_bytes", uint64(binary.LittleEndian.Uint32(data[20:]))))
+		}
+		s.diagnosticRecordLocked(reason, r, attrs...)
+	}
+	return ret
+}

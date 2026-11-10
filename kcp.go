@@ -152,9 +152,10 @@ type KCP struct {
 
 	acklist []ackItem
 
-	buffer   []byte
-	reserved int
-	output   output_callback
+	buffer     []byte
+	reserved   int
+	diagnostic func(string, uint32)
+	output     output_callback
 }
 
 type ackItem struct {
@@ -592,6 +593,11 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 			latest = ts
 		} else if cmd == IKCP_CMD_PUSH {
 			repeat := true
+			if _itimediff(sn, kcp.rcv_nxt+kcp.rcv_wnd) >= 0 {
+				kcp.diagnosticInput("out_of_window", sn)
+			} else if _itimediff(sn, kcp.rcv_nxt) < 0 {
+				kcp.diagnosticInput("old_segment", sn)
+			}
 			if _itimediff(sn, kcp.rcv_nxt+kcp.rcv_wnd) < 0 {
 				kcp.ack_push(sn, ts)
 				if _itimediff(sn, kcp.rcv_nxt) >= 0 {
@@ -604,17 +610,25 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 					seg.sn = sn
 					seg.una = una
 					seg.data = data[:length] // delayed data copying
+					if _itimediff(sn, kcp.rcv_nxt) > 0 {
+						kcp.diagnosticInput("receive_gap", sn)
+					}
 					repeat = kcp.parse_data(seg)
+					if repeat {
+						kcp.diagnosticInput("duplicate_segment", sn)
+					}
 				}
 			}
 			if regular && repeat {
 				atomic.AddUint64(&DefaultSnmp.RepeatSegs, 1)
 			}
 		} else if cmd == IKCP_CMD_WASK {
+			kcp.diagnosticInput("window_probe_received", sn)
 			// ready to send back IKCP_CMD_WINS in Ikcp_flush
 			// tell remote my window size
 			kcp.probe |= IKCP_ASK_TELL
 		} else if cmd == IKCP_CMD_WINS {
+			kcp.diagnosticInput("window_response_received", sn)
 			// do nothing
 		} else {
 			return -3

@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"sync"
@@ -128,7 +129,8 @@ type (
 		keepAliveLastSent time.Time
 		keepAliveSide     int32
 
-		mu sync.Mutex
+		diagnostics *diagnosticState
+		mu          sync.Mutex
 	}
 
 	setReadBuffer interface {
@@ -194,6 +196,12 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 			sess.output(buf[:size])
 		}
 	})
+	if l != nil {
+		if d := l.diagnostics.Load(); d != nil {
+			sess.diagnostics = newDiagnosticState(d.handler)
+			sess.kcp.diagnostic = sess.diagnosticSegmentLocked
+		}
+	}
 	sess.kcp.ReserveBytes(sess.headerSize)
 
 	if sess.l == nil { // it's a client connection
@@ -209,6 +217,8 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 	sess.keepAliveIdle = 60 * time.Second
 	sess.keepAliveLastSent = timeNow
 	sess.keepAliveSide = 0
+
+	sess.diagnosticLocked("session_created")
 
 	// start per-session updater
 	SystemTimedSched.Put(sess.update, timeNow)
@@ -237,6 +247,7 @@ RESET_READ_TIMER:
 		if len(s.bufptr) > 0 { // copy from buffer into b
 			n = copy(b, s.bufptr)
 			s.bufptr = s.bufptr[n:]
+			s.diagnosticLocked("application_read", slog.Int("bytes", n))
 			s.mu.Unlock()
 			atomic.AddUint64(&DefaultSnmp.BytesReceived, uint64(n))
 			return n, nil
@@ -245,6 +256,7 @@ RESET_READ_TIMER:
 		if size := s.kcp.PeekSize(); size > 0 { // peek data size from kcp
 			if len(b) >= size { // receive data into 'b' directly
 				s.kcp.Recv(b)
+				s.diagnosticLocked("application_read", slog.Int("bytes", size))
 				s.mu.Unlock()
 				atomic.AddUint64(&DefaultSnmp.BytesReceived, uint64(size))
 				return size, nil
@@ -260,6 +272,7 @@ RESET_READ_TIMER:
 			s.kcp.Recv(s.recvbuf)
 			n = copy(b, s.recvbuf)   // copy to 'b'
 			s.bufptr = s.recvbuf[n:] // pointer update
+			s.diagnosticLocked("application_read", slog.Int("bytes", n))
 			s.mu.Unlock()
 			atomic.AddUint64(&DefaultSnmp.BytesReceived, uint64(n))
 			return n, nil
@@ -272,6 +285,9 @@ RESET_READ_TIMER:
 		case <-s.chReadEvent:
 			goto RESET_READ_TIMER
 		case <-c:
+			s.mu.Lock()
+			s.diagnosticLocked("application_read_timeout")
+			s.mu.Unlock()
 			return 0, errors.WithStack(errTimeout)
 		case <-s.chSocketReadError:
 			return 0, s.socketReadError.Load().(error)
@@ -349,17 +365,22 @@ RESET_WRITE_TIMER:
 				s.kcp.flush(false)
 				s.uncork()
 			}
+			s.diagnosticLocked("application_write_queued", slog.Int("bytes", n))
 			s.mu.Unlock()
 			atomic.AddUint64(&DefaultSnmp.BytesSent, uint64(n))
 			return n, nil
 		}
 
+		s.diagnosticLocked("application_write_blocked")
 		s.mu.Unlock()
 
 		select {
 		case <-s.chWriteEvent:
 			goto RESET_WRITE_TIMER
 		case <-c:
+			s.mu.Lock()
+			s.diagnosticLocked("application_write_timeout")
+			s.mu.Unlock()
 			return 0, errors.WithStack(errTimeout)
 		case <-s.chSocketWriteError:
 			return 0, s.socketWriteError.Load().(error)
@@ -383,7 +404,9 @@ func (s *UDPSession) uncork() {
 }
 
 // Close closes the connection.
-func (s *UDPSession) Close() error {
+func (s *UDPSession) Close() error { return s.closeWithReason("upper_layer_close") }
+
+func (s *UDPSession) closeWithReason(reason string) error {
 	var once bool
 	s.dieOnce.Do(func() {
 		close(s.die)
@@ -395,6 +418,7 @@ func (s *UDPSession) Close() error {
 
 		// try best to send all queued messages
 		s.mu.Lock()
+		s.diagnosticLocked("session_closed", slog.String("close_reason", reason))
 		s.kcp.flush(false)
 		s.uncork()
 		// release pending segments
@@ -701,6 +725,7 @@ func (s *UDPSession) notifyWriteEvent() {
 func (s *UDPSession) notifyReadError(err error) {
 	s.socketReadErrorOnce.Do(func() {
 		s.socketReadError.Store(err)
+		s.diagnostics.emit("socket_read_error", slog.String("error", err.Error()), slog.String("remote", s.remote.String()), slog.Uint64("conv", uint64(s.kcp.conv)))
 		close(s.chSocketReadError)
 	})
 }
@@ -708,6 +733,7 @@ func (s *UDPSession) notifyReadError(err error) {
 func (s *UDPSession) notifyWriteError(err error) {
 	s.socketWriteErrorOnce.Do(func() {
 		s.socketWriteError.Store(err)
+		s.diagnostics.emit("socket_write_error", slog.String("error", err.Error()), slog.String("remote", s.remote.String()), slog.Uint64("conv", uint64(s.kcp.conv)))
 		close(s.chSocketWriteError)
 	})
 }
@@ -753,7 +779,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 			}
 			recovers := s.fecDecoder.decode(f)
 			if f.flag() == typeData {
-				if ret := s.kcp.Input(data[fecHeaderSizePlus2:], true, s.ackNoDelay); ret != 0 {
+				if ret := s.diagnosticInput(data[fecHeaderSizePlus2:], true); ret != 0 {
 					kcpInErrors++
 				}
 			}
@@ -762,7 +788,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 				if len(r) >= 2 { // must be larger than 2bytes
 					sz := binary.LittleEndian.Uint16(r)
 					if int(sz) <= len(r) && sz >= 2 {
-						if ret := s.kcp.Input(r[2:sz], false, s.ackNoDelay); ret == 0 {
+						if ret := s.diagnosticInput(r[2:sz], false); ret == 0 {
 							fecRecovered++
 						} else {
 							kcpInErrors++
@@ -794,7 +820,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		}
 	} else {
 		s.mu.Lock()
-		if ret := s.kcp.Input(data, true, s.ackNoDelay); ret != 0 {
+		if ret := s.diagnosticInput(data, true); ret != 0 {
 			kcpInErrors++
 		}
 		if n := s.kcp.PeekSize(); n > 0 {
@@ -841,8 +867,9 @@ func (s *UDPSession) updateKeepAlive(timeNow time.Time) bool {
 	if timeNow.After(lastActive.Add(s.keepAliveIdle)) {
 		// 超过idle时间未有包到达, 断开连接，通知上层
 		// Close acquires mu to flush and release KCP state.
+		s.diagnosticLocked("keepalive_idle_timeout", slog.Duration("idle_limit", s.keepAliveIdle), slog.Duration("idle_elapsed", timeNow.Sub(lastActive)))
 		s.mu.Unlock()
-		_ = s.Close()
+		_ = s.closeWithReason("keepalive_idle_timeout")
 		return false
 	}
 
@@ -854,6 +881,7 @@ func (s *UDPSession) updateKeepAlive(timeNow time.Time) bool {
 	if sd && !timeNow.Before(lastActive.Add(s.keepAliveInterval)) && !timeNow.Before(lastSendKeepAlive.Add(keepAliveRetryInterval(s.keepAliveInterval))) {
 		s.kcp.SendKeepAlive()
 		s.keepAliveLastSent = timeNow
+		s.diagnosticLocked("keepalive_probe_scheduled", slog.Duration("idle_elapsed", timeNow.Sub(lastActive)))
 	}
 	s.mu.Unlock()
 
@@ -886,12 +914,17 @@ type (
 		chSocketReadError   chan struct{}
 		socketReadErrorOnce sync.Once
 
-		rd atomic.Value // read deadline for Accept()
+		diagnostics atomic.Pointer[diagnosticState]
+		rd          atomic.Value // read deadline for Accept()
 	}
 )
 
 // packet input stage
 func (l *Listener) packetInput(data []byte, addr net.Addr) {
+	if len(data) < IKCP_OVERHEAD {
+		l.diagnostics.Load().emit("short_packet", slog.String("remote", addr.String()), slog.Int("packet_bytes", len(data)))
+	}
+
 	decrypted := false
 	if l.block != nil && len(data) >= cryptHeaderSize {
 		l.block.Decrypt(data, data)
@@ -902,6 +935,7 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 			decrypted = true
 		} else {
 			atomic.AddUint64(&DefaultSnmp.InCsumErrors, 1)
+			l.diagnostics.Load().emit("checksum_error", slog.String("remote", addr.String()), slog.Int("packet_bytes", len(data)))
 		}
 	} else if l.block == nil {
 		decrypted = true
@@ -929,16 +963,23 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 			convRecovered = true
 		}
 
+		if !ok && !convRecovered {
+			l.diagnostics.Load().emit("fec_without_session", slog.String("remote", addr.String()), slog.Int("packet_bytes", len(data)))
+		}
 		if ok { // existing connection
 			if !convRecovered || conv == s.kcp.conv { // parity data or valid conversation
 				s.kcpInput(data)
 			} else if sn == 0 { // should replace current connection
-				s.Close()
+				l.diagnostics.Load().emit("conv_replaced", slog.String("remote", addr.String()), slog.Uint64("conv", uint64(s.kcp.conv)), slog.Uint64("packet_conv", uint64(conv)), slog.Uint64("sn", uint64(sn)))
+				s.closeWithReason("conv_replaced")
 				s = nil
+			} else {
+				l.diagnostics.Load().emit("conv_mismatch", slog.String("remote", addr.String()), slog.Uint64("conv", uint64(s.kcp.conv)), slog.Uint64("packet_conv", uint64(conv)), slog.Uint64("sn", uint64(sn)))
 			}
 		}
 
 		if s == nil && convRecovered { // new session
+			l.diagnostics.Load().emit("session_missing", slog.String("remote", addr.String()), slog.Uint64("packet_conv", uint64(conv)), slog.Uint64("sn", uint64(sn)))
 			if len(l.chAccepts) < cap(l.chAccepts) { // do not let the new sessions overwhelm accept queue
 				s := newUDPSession(conv, l.dataShards, l.parityShards, l, l.conn, false, addr, l.block)
 				s.kcpInput(data)
@@ -946,6 +987,8 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 				l.sessions[addr.String()] = s
 				l.sessionLock.Unlock()
 				l.chAccepts <- s
+			} else {
+				l.diagnostics.Load().emit("accept_queue_full", slog.String("remote", addr.String()), slog.Uint64("packet_conv", uint64(conv)), slog.Uint64("sn", uint64(sn)))
 			}
 		}
 	}
@@ -954,6 +997,10 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 func (l *Listener) notifyReadError(err error) {
 	l.socketReadErrorOnce.Do(func() {
 		l.socketReadError.Store(err)
+		d := l.diagnostics.Load()
+		if r, ok := d.prepare("listener_socket_read_error"); ok {
+			d.handle(r, slog.String("local", l.conn.LocalAddr().String()), slog.String("error", err.Error()))
+		}
 		close(l.chSocketReadError)
 
 		// propagate read error to all sessions
