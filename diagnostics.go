@@ -140,8 +140,13 @@ func (s *UDPSession) diagnosticInput(data []byte, regular bool) int {
 		}
 	}
 	if r, ok := s.diagnostics.prepare(reason); ok {
-		// Reserve space for the base fields, first header and failure details.
-		attrs := make([]slog.Attr, 0, 3+7+4)
+		const packetFields = 3 + 7 // base fields and first header
+		var attrs []slog.Attr
+		if result.code == 0 {
+			attrs = make([]slog.Attr, 0, packetFields)
+		} else {
+			attrs = make([]slog.Attr, 0, packetFields+9)
+		}
 		attrs = append(attrs,
 			slog.Int("input_result", result.code),
 			slog.Int("packet_bytes", len(data)),
@@ -159,16 +164,54 @@ func (s *UDPSession) diagnosticInput(data []byte, regular bool) int {
 			)
 		}
 		if result.code != 0 {
-			attrs = append(attrs,
-				slog.Int("failure_offset", len(data)-result.remainingBytes),
-				slog.Int("remaining_bytes", result.remainingBytes),
-				slog.Uint64("parsed_segments", result.parsedSegments),
-			)
-			if result.remainingBytes >= IKCP_OVERHEAD {
-				attrs = append(attrs, slog.Uint64("failure_conv", uint64(result.failureConv)))
-			}
+			attrs = appendInputErrorAttrs(attrs, data, result)
 		}
 		s.diagnosticRecordLocked(reason, r, attrs...)
 	}
 	return result.code
+}
+
+// Only inspect packet contents after the input_error rate limit admits the log.
+func appendInputErrorAttrs(attrs []slog.Attr, data []byte, result inputResult) []slog.Attr {
+	offset := len(data) - result.remainingBytes
+	remaining := data[offset:]
+	allZero := true
+	for _, b := range remaining {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	attrs = append(attrs,
+		slog.Int("failure_offset", offset),
+		slog.Int("remaining_bytes", len(remaining)),
+		slog.Uint64("parsed_segments", result.parsedSegments),
+		slog.Bool("remaining_all_zero", allZero),
+	)
+	if len(remaining) >= IKCP_OVERHEAD {
+		attrs = append(attrs,
+			slog.Uint64("failure_conv", uint64(result.failureConv)),
+			slog.Int("failure_cmd", int(remaining[4])),
+			slog.Uint64("failure_declared_body_bytes", uint64(binary.LittleEndian.Uint32(remaining[20:]))),
+		)
+	}
+
+	// Walk the validated prefix by header lengths, skipping all body bytes.
+	prefix := data[:offset]
+	for len(prefix) >= IKCP_OVERHEAD {
+		length := binary.LittleEndian.Uint32(prefix[20:])
+		body := prefix[IKCP_OVERHEAD:]
+		if uint64(length) > uint64(len(body)) {
+			break
+		}
+		if int(length) == len(body) {
+			attrs = append(attrs,
+				slog.Uint64("previous_sn", uint64(binary.LittleEndian.Uint32(prefix[IKCP_SN_OFFSET:]))),
+				slog.Uint64("previous_declared_body_bytes", uint64(length)),
+			)
+			break
+		}
+		prefix = body[length:]
+	}
+	return attrs
 }

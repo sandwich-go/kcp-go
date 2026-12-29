@@ -80,6 +80,13 @@ func TestDiagnosticInputReasonsAndDisabled(t *testing.T) {
 func TestDiagnosticInputErrorLocation(t *testing.T) {
 	first := diagnosticData(1, 0)
 	second := diagnosticData(1, 1)
+	padded := make([]byte, 1024)
+	copy(padded, first)
+	copy(padded[len(first):], second)
+	binary.LittleEndian.PutUint32(padded[len(first)+20:], 3)
+	offset := len(first) + IKCP_OVERHEAD + 3
+	nonzeroTail := append([]byte(nil), padded...)
+	nonzeroTail[len(nonzeroTail)-1] = 1
 	tests := []struct {
 		name   string
 		packet []byte
@@ -88,12 +95,47 @@ func TestDiagnosticInputErrorLocation(t *testing.T) {
 		want   map[string]slog.Value
 	}{
 		{
+			name: "zero tail after two segments", packet: padded,
+			reason: "input_error", code: -1,
+			want: map[string]slog.Value{
+				"failure_offset": slog.IntValue(offset), "remaining_bytes": slog.IntValue(len(padded) - offset),
+				"parsed_segments": slog.Uint64Value(2), "failure_conv": slog.Uint64Value(0),
+				"failure_cmd": slog.IntValue(0), "failure_declared_body_bytes": slog.Uint64Value(0),
+				"previous_sn": slog.Uint64Value(1), "previous_declared_body_bytes": slog.Uint64Value(3),
+				"remaining_all_zero": slog.BoolValue(true),
+			},
+		},
+		{
+			name: "nonzero last byte after zero header", packet: nonzeroTail,
+			reason: "input_error", code: -1,
+			want: map[string]slog.Value{
+				"failure_offset": slog.IntValue(offset), "remaining_bytes": slog.IntValue(len(padded) - offset),
+				"parsed_segments": slog.Uint64Value(2), "failure_conv": slog.Uint64Value(0),
+				"failure_cmd": slog.IntValue(0), "failure_declared_body_bytes": slog.Uint64Value(0),
+				"previous_sn": slog.Uint64Value(1), "previous_declared_body_bytes": slog.Uint64Value(3),
+				"remaining_all_zero": slog.BoolValue(false),
+			},
+		},
+		{
+			name: "invalid first command", packet: keepAlivePacket(1, 99),
+			reason: "input_error", code: -3,
+			want: map[string]slog.Value{
+				"failure_offset": slog.IntValue(0), "remaining_bytes": slog.IntValue(IKCP_OVERHEAD),
+				"parsed_segments": slog.Uint64Value(0), "failure_conv": slog.Uint64Value(1),
+				"failure_cmd": slog.IntValue(99), "failure_declared_body_bytes": slog.Uint64Value(0),
+				"remaining_all_zero": slog.BoolValue(false),
+			},
+		},
+		{
 			name: "conversation mismatch after a valid segment", packet: append(first, diagnosticData(2, 1)...),
 			reason: "input_error", code: -1,
 			want: map[string]slog.Value{
 				"failure_offset": slog.IntValue(len(first)), "remaining_bytes": slog.IntValue(len(second)),
 				"failure_conv": slog.Uint64Value(2), "parsed_segments": slog.Uint64Value(1),
 				"packet_conv": slog.Uint64Value(1),
+				"failure_cmd": slog.IntValue(IKCP_CMD_PUSH), "failure_declared_body_bytes": slog.Uint64Value(1),
+				"previous_sn": slog.Uint64Value(0), "previous_declared_body_bytes": slog.Uint64Value(1),
+				"remaining_all_zero": slog.BoolValue(false),
 			},
 		},
 		{
@@ -102,6 +144,9 @@ func TestDiagnosticInputErrorLocation(t *testing.T) {
 			want: map[string]slog.Value{
 				"failure_offset": slog.IntValue(len(first)), "remaining_bytes": slog.IntValue(len(second) - 1),
 				"failure_conv": slog.Uint64Value(1), "parsed_segments": slog.Uint64Value(1),
+				"failure_cmd": slog.IntValue(IKCP_CMD_PUSH), "failure_declared_body_bytes": slog.Uint64Value(1),
+				"previous_sn": slog.Uint64Value(0), "previous_declared_body_bytes": slog.Uint64Value(1),
+				"remaining_all_zero": slog.BoolValue(false),
 			},
 		},
 		{
@@ -110,13 +155,17 @@ func TestDiagnosticInputErrorLocation(t *testing.T) {
 			want: map[string]slog.Value{
 				"failure_offset": slog.IntValue(len(first)), "remaining_bytes": slog.IntValue(IKCP_OVERHEAD),
 				"failure_conv": slog.Uint64Value(1), "parsed_segments": slog.Uint64Value(1),
+				"failure_cmd": slog.IntValue(99), "failure_declared_body_bytes": slog.Uint64Value(0),
+				"previous_sn": slog.Uint64Value(0), "previous_declared_body_bytes": slog.Uint64Value(1),
+				"remaining_all_zero": slog.BoolValue(false),
 			},
 		},
 		{
 			name: "short header", packet: first[:4], reason: "input_error", code: -1,
 			want: map[string]slog.Value{
 				"failure_offset": slog.IntValue(0), "remaining_bytes": slog.IntValue(4),
-				"parsed_segments": slog.Uint64Value(0),
+				"parsed_segments":    slog.Uint64Value(0),
+				"remaining_all_zero": slog.BoolValue(false),
 			},
 		},
 		{name: "successful input", packet: append(first, second...), reason: "packet_input"},
@@ -142,7 +191,10 @@ func TestDiagnosticInputErrorLocation(t *testing.T) {
 					t.Errorf("%s = %v, want %v", key, got, want)
 				}
 			}
-			for _, key := range []string{"failure_offset", "remaining_bytes", "failure_conv", "parsed_segments"} {
+			for _, key := range []string{
+				"failure_offset", "remaining_bytes", "failure_conv", "parsed_segments",
+				"failure_cmd", "failure_declared_body_bytes", "previous_sn", "previous_declared_body_bytes", "remaining_all_zero",
+			} {
 				if _, present := fields[key]; present {
 					if _, expected := test.want[key]; !expected {
 						t.Errorf("unexpected field %s", key)
