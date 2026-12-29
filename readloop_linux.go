@@ -1,11 +1,14 @@
+//go:build linux
 // +build linux
 
 package kcp
 
 import (
+	"log/slog"
 	"net"
 	"os"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/pkg/errors"
 	"golang.org/x/net/ipv4"
@@ -40,6 +43,9 @@ func (s *UDPSession) readLoop() {
 				}
 
 				// source and size has validated
+				if msg.Flags&syscall.MSG_TRUNC != 0 {
+					logTruncatedUDP(s.diagnostics, s.conn.LocalAddr(), msg)
+				}
 				s.packetInput(msg.Buffers[0][:msg.N])
 			}
 		} else {
@@ -90,6 +96,9 @@ func (l *Listener) monitor() {
 		if count, err := xconn.ReadBatch(msgs, 0); err == nil {
 			for i := 0; i < count; i++ {
 				msg := &msgs[i]
+				if msg.Flags&syscall.MSG_TRUNC != 0 {
+					logTruncatedUDP(l.diagnostics.Load(), l.conn.LocalAddr(), msg)
+				}
 				l.packetInput(msg.Buffers[0][:msg.N], msg.Addr)
 			}
 		} else {
@@ -107,5 +116,13 @@ func (l *Listener) monitor() {
 			l.notifyReadError(errors.WithStack(err))
 			return
 		}
+	}
+}
+
+func logTruncatedUDP(d *diagnosticState, local net.Addr, msg *ipv4.Message) {
+	if r, ok := d.prepare("udp_packet_truncated"); ok {
+		d.handle(r, slog.String("local", local.String()), slog.String("remote", msg.Addr.String()),
+			slog.Int("packet_bytes", msg.N), slog.Int("receive_buffer_bytes", len(msg.Buffers[0])),
+			slog.Int("msg_flags", msg.Flags))
 	}
 }

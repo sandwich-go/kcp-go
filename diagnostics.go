@@ -26,6 +26,13 @@ type diagnosticLimit struct {
 	at         time.Time
 	suppressed uint64
 }
+
+type inputErrorSnapshot struct {
+	at             time.Time
+	code           int
+	parsedSegments uint64
+}
+
 type diagnosticState struct {
 	handler slog.Handler
 	mu      sync.Mutex
@@ -89,7 +96,16 @@ func (s *UDPSession) diagnosticRecordLocked(reason string, r slog.Record, attrs 
 	if s.conn != nil {
 		fields = append(fields, slog.String("local", s.conn.LocalAddr().String()))
 	}
-	if reason == "session_closed" {
+	switch reason {
+	case "keepalive_idle_timeout":
+		if last := s.lastInputError; !last.at.IsZero() {
+			fields = append(fields,
+				slog.Time("last_input_error_at", last.at),
+				slog.Int("last_input_error_result", last.code),
+				slog.Uint64("last_input_error_parsed_segments", last.parsedSegments),
+			)
+		}
+	case "session_closed":
 		s.diagnostics.mu.Lock()
 		counts := make(map[string]uint64)
 		for key, limit := range s.diagnostics.limits {
@@ -113,17 +129,32 @@ func (kcp *KCP) diagnosticInput(reason string, sn uint32) {
 	}
 }
 func (s *UDPSession) diagnosticInput(data []byte, regular bool) int {
-	ret := s.kcp.Input(data, regular, s.ackNoDelay)
+	result := s.kcp.input(data, regular, s.ackNoDelay)
 	reason := "packet_input"
-	if ret != 0 {
+	if result.code != 0 {
 		reason = "input_error"
+		if s.diagnostics != nil {
+			s.lastInputError = inputErrorSnapshot{
+				at: time.Now(), code: result.code, parsedSegments: result.parsedSegments,
+			}
+		}
 	}
 	if r, ok := s.diagnostics.prepare(reason); ok {
-		attrs := []slog.Attr{slog.Int("input_result", ret), slog.Int("packet_bytes", len(data)), slog.Bool("regular", regular)}
+		attrs := []slog.Attr{slog.Int("input_result", result.code), slog.Int("packet_bytes", len(data)), slog.Bool("regular", regular)}
 		if len(data) >= IKCP_OVERHEAD {
 			attrs = append(attrs, slog.Uint64("packet_conv", uint64(binary.LittleEndian.Uint32(data))), slog.Uint64("sn", uint64(binary.LittleEndian.Uint32(data[12:]))), slog.Uint64("una", uint64(binary.LittleEndian.Uint32(data[16:]))), slog.Int("cmd", int(data[4])), slog.Int("frg", int(data[5])), slog.Int("packet_wnd", int(binary.LittleEndian.Uint16(data[6:]))), slog.Uint64("declared_body_bytes", uint64(binary.LittleEndian.Uint32(data[20:]))))
 		}
+		if result.code != 0 {
+			attrs = append(attrs,
+				slog.Int("failure_offset", len(data)-result.remainingBytes),
+				slog.Int("remaining_bytes", result.remainingBytes),
+				slog.Uint64("parsed_segments", result.parsedSegments),
+			)
+			if result.remainingBytes >= IKCP_OVERHEAD {
+				attrs = append(attrs, slog.Uint64("failure_conv", uint64(result.failureConv)))
+			}
+		}
 		s.diagnosticRecordLocked(reason, r, attrs...)
 	}
-	return ret
+	return result.code
 }

@@ -76,6 +76,83 @@ func TestDiagnosticInputReasonsAndDisabled(t *testing.T) {
 		})
 	}
 }
+
+func TestDiagnosticInputErrorLocation(t *testing.T) {
+	first := diagnosticData(1, 0)
+	second := diagnosticData(1, 1)
+	tests := []struct {
+		name   string
+		packet []byte
+		reason string
+		code   int
+		want   map[string]slog.Value
+	}{
+		{
+			name: "conversation mismatch after a valid segment", packet: append(first, diagnosticData(2, 1)...),
+			reason: "input_error", code: -1,
+			want: map[string]slog.Value{
+				"failure_offset": slog.IntValue(len(first)), "remaining_bytes": slog.IntValue(len(second)),
+				"failure_conv": slog.Uint64Value(2), "parsed_segments": slog.Uint64Value(1),
+				"packet_conv": slog.Uint64Value(1),
+			},
+		},
+		{
+			name: "truncated body after a valid segment", packet: append(first, second[:len(second)-1]...),
+			reason: "input_error", code: -2,
+			want: map[string]slog.Value{
+				"failure_offset": slog.IntValue(len(first)), "remaining_bytes": slog.IntValue(len(second) - 1),
+				"failure_conv": slog.Uint64Value(1), "parsed_segments": slog.Uint64Value(1),
+			},
+		},
+		{
+			name: "invalid command after a valid segment", packet: append(first, keepAlivePacket(1, 99)...),
+			reason: "input_error", code: -3,
+			want: map[string]slog.Value{
+				"failure_offset": slog.IntValue(len(first)), "remaining_bytes": slog.IntValue(IKCP_OVERHEAD),
+				"failure_conv": slog.Uint64Value(1), "parsed_segments": slog.Uint64Value(1),
+			},
+		},
+		{
+			name: "short header", packet: first[:4], reason: "input_error", code: -1,
+			want: map[string]slog.Value{
+				"failure_offset": slog.IntValue(0), "remaining_bytes": slog.IntValue(4),
+				"parsed_segments": slog.Uint64Value(0),
+			},
+		},
+		{name: "successful input", packet: append(first, second...), reason: "packet_input"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			h := &diagnosticRecorder{enabled: true}
+			s := newKeepAliveTestSession(t)
+			s.diagnostics = newDiagnosticState(h)
+			if got := s.diagnosticInput(test.packet, true); got != test.code {
+				t.Fatalf("input result = %d, want %d", got, test.code)
+			}
+			if len(h.records) != 1 || h.count(test.reason) != 1 {
+				t.Fatalf("expected one %s record, got %v", test.reason, h.records)
+			}
+			fields := make(map[string]slog.Value)
+			h.records[0].Attrs(func(attr slog.Attr) bool {
+				fields[attr.Key] = attr.Value
+				return true
+			})
+			for key, want := range test.want {
+				if got := fields[key]; !got.Equal(want) {
+					t.Errorf("%s = %v, want %v", key, got, want)
+				}
+			}
+			for _, key := range []string{"failure_offset", "remaining_bytes", "failure_conv", "parsed_segments"} {
+				if _, present := fields[key]; present {
+					if _, expected := test.want[key]; !expected {
+						t.Errorf("unexpected field %s", key)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestDiagnosticListenerMismatchAndShortPacket(t *testing.T) {
 	h := &diagnosticRecorder{enabled: true}
 	s := newKeepAliveTestSession(t)
@@ -103,12 +180,40 @@ func TestDiagnosticKeepAliveTimeoutAndCloseOnce(t *testing.T) {
 	if !s.updateKeepAlive(now) || h.count("keepalive_probe_scheduled") != 1 {
 		t.Fatal("missing probe event")
 	}
+	s.diagnosticInput(keepAlivePacket(1, 99), true)
+	first := diagnosticData(1, 0)
+	second := diagnosticData(2, 1)
+	before := time.Now()
+	s.diagnosticInput(append(first, second...), true)
+	after := time.Now()
+	if h.count("input_error") != 1 {
+		t.Fatal("expected the second input_error to be rate-limited")
+	}
 	if s.updateKeepAlive(now.Add(21 * time.Second)) {
 		t.Fatal("expected idle close")
 	}
 	_ = s.Close()
 	if h.count("keepalive_idle_timeout") != 1 || h.count("session_closed") != 1 {
 		t.Fatal("missing or repeated close events")
+	}
+	for _, record := range h.records {
+		fields := make(map[string]slog.Value)
+		record.Attrs(func(attr slog.Attr) bool {
+			fields[attr.Key] = attr.Value
+			return true
+		})
+		if fields["reason"].String() != "keepalive_idle_timeout" {
+			continue
+		}
+		if at := fields["last_input_error_at"].Time(); at.Before(before) || at.After(after) {
+			t.Errorf("last_input_error_at = %v, want time of the second failure", at)
+		}
+		if got := fields["last_input_error_result"].Int64(); got != -1 {
+			t.Errorf("last_input_error_result = %d, want -1", got)
+		}
+		if got := fields["last_input_error_parsed_segments"].Uint64(); got != 1 {
+			t.Errorf("last_input_error_parsed_segments = %d, want 1", got)
+		}
 	}
 }
 func TestDiagnosticRateLimitSuppression(t *testing.T) {

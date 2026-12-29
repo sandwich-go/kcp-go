@@ -129,8 +129,9 @@ type (
 		keepAliveLastSent time.Time
 		keepAliveSide     int32
 
-		diagnostics *diagnosticState
-		mu          sync.Mutex
+		diagnostics    *diagnosticState
+		lastInputError inputErrorSnapshot // protected by mu
+		mu             sync.Mutex
 	}
 
 	setReadBuffer interface {

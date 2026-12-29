@@ -530,6 +530,13 @@ func (kcp *KCP) parse_data(newseg segment) bool {
 	return repeat
 }
 
+type inputResult struct {
+	code           int
+	remainingBytes int // includes the failed segment's header
+	failureConv    uint32
+	parsedSegments uint64
+}
+
 // Input a packet into kcp state machine.
 //
 // 'regular' indicates it's a real data packet from remote, and it means it's not generated from ReedSolomon
@@ -537,9 +544,13 @@ func (kcp *KCP) parse_data(newseg segment) bool {
 //
 // 'ackNoDelay' will trigger immediate ACK, but surely it will not be efficient in bandwidth
 func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
+	return kcp.input(data, regular, ackNoDelay).code
+}
+
+func (kcp *KCP) input(data []byte, regular, ackNoDelay bool) inputResult {
 	snd_una := kcp.snd_una
 	if len(data) < IKCP_OVERHEAD {
-		return -1
+		return inputResult{code: -1, remainingBytes: len(data)}
 	}
 
 	var latest uint32 // the latest ack packet
@@ -556,25 +567,25 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 			break
 		}
 
-		data = ikcp_decode32u(data, &conv)
+		header := ikcp_decode32u(data, &conv)
 		if conv != kcp.conv {
-			return -1
+			return inputResult{code: -1, remainingBytes: len(data), failureConv: conv, parsedSegments: inSegs}
 		}
 
-		data = ikcp_decode8u(data, &cmd)
-		data = ikcp_decode8u(data, &frg)
-		data = ikcp_decode16u(data, &wnd)
-		data = ikcp_decode32u(data, &ts)
-		data = ikcp_decode32u(data, &sn)
-		data = ikcp_decode32u(data, &una)
-		data = ikcp_decode32u(data, &length)
-		if len(data) < int(length) {
-			return -2
+		header = ikcp_decode8u(header, &cmd)
+		header = ikcp_decode8u(header, &frg)
+		header = ikcp_decode16u(header, &wnd)
+		header = ikcp_decode32u(header, &ts)
+		header = ikcp_decode32u(header, &sn)
+		header = ikcp_decode32u(header, &una)
+		body := ikcp_decode32u(header, &length)
+		if len(body) < int(length) {
+			return inputResult{code: -2, remainingBytes: len(data), failureConv: conv, parsedSegments: inSegs}
 		}
 
 		if cmd != IKCP_CMD_PUSH && cmd != IKCP_CMD_ACK &&
 			cmd != IKCP_CMD_WASK && cmd != IKCP_CMD_WINS {
-			return -3
+			return inputResult{code: -3, remainingBytes: len(data), failureConv: conv, parsedSegments: inSegs}
 		}
 
 		// only trust window updates from regular packets. i.e: latest update
@@ -609,7 +620,7 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 					seg.ts = ts
 					seg.sn = sn
 					seg.una = una
-					seg.data = data[:length] // delayed data copying
+					seg.data = body[:length] // delayed data copying
 					if _itimediff(sn, kcp.rcv_nxt) > 0 {
 						kcp.diagnosticInput("receive_gap", sn)
 					}
@@ -630,12 +641,10 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 		} else if cmd == IKCP_CMD_WINS {
 			kcp.diagnosticInput("window_response_received", sn)
 			// do nothing
-		} else {
-			return -3
 		}
 
 		inSegs++
-		data = data[length:]
+		data = body[length:]
 	}
 	atomic.AddUint64(&DefaultSnmp.InSegs, inSegs)
 
@@ -687,7 +696,7 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 		kcp.lastest_active = time.Now()
 	}
 
-	return 0
+	return inputResult{}
 }
 
 func (kcp *KCP) wnd_unused() uint16 {
