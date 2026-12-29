@@ -548,6 +548,18 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 }
 
 func (kcp *KCP) input(data []byte, regular, ackNoDelay bool) inputResult {
+	result := kcp.processInput(data, regular, ackNoDelay)
+	// A later parse error does not undo successfully processed segments.
+	if result.parsedSegments != 0 {
+		atomic.AddUint64(&DefaultSnmp.InSegs, result.parsedSegments)
+		if kcp.enable_keep_alive {
+			kcp.lastest_active = time.Now()
+		}
+	}
+	return result
+}
+
+func (kcp *KCP) processInput(data []byte, regular, ackNoDelay bool) inputResult {
 	snd_una := kcp.snd_una
 	if len(data) < IKCP_OVERHEAD {
 		return inputResult{code: -1, remainingBytes: len(data)}
@@ -646,8 +658,6 @@ func (kcp *KCP) input(data []byte, regular, ackNoDelay bool) inputResult {
 		inSegs++
 		data = body[length:]
 	}
-	atomic.AddUint64(&DefaultSnmp.InSegs, inSegs)
-
 	// update rtt with the latest ts
 	// ignore the FEC packet
 	if flag != 0 && regular {
@@ -692,11 +702,7 @@ func (kcp *KCP) input(data []byte, regular, ackNoDelay bool) inputResult {
 		kcp.flush(true)
 	}
 
-	if inSegs != 0 && kcp.enable_keep_alive {
-		kcp.lastest_active = time.Now()
-	}
-
-	return inputResult{}
+	return inputResult{parsedSegments: inSegs}
 }
 
 func (kcp *KCP) wnd_unused() uint16 {

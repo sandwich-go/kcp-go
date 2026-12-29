@@ -239,6 +239,40 @@ func TestKeepAliveProbeAnyValidInputRestartsQuietInterval(t *testing.T) {
 	}
 }
 
+func TestKeepAlivePartialInputRestartsIdleTimeout(t *testing.T) {
+	const idle = 40 * time.Second
+	for _, test := range []struct {
+		name string
+		tail []byte
+		code int
+	}{
+		{name: "conversation mismatch", tail: diagnosticData(2, 1), code: -1},
+		{name: "truncated body", tail: diagnosticData(1, 1)[:IKCP_OVERHEAD], code: -2},
+		{name: "invalid command", tail: keepAlivePacket(1, 99), code: -3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newKeepAliveTestSession(t)
+			session.SetKeepAlive(true, 19*time.Second, idle, keepAliveBothSend)
+			now := time.Now()
+			session.kcp.lastest_active = now.Add(time.Second - idle)
+
+			packet := append(diagnosticData(1, 0), test.tail...)
+			if code := session.diagnosticInput(packet, true); code != test.code {
+				t.Fatalf("input result = %d, want %d", code, test.code)
+			}
+			if size := session.kcp.PeekSize(); size != 1 {
+				t.Fatalf("queued payload size = %d, want 1", size)
+			}
+			if active := session.kcp.LatestActive(); active.Before(now) {
+				t.Fatal("valid prefix did not refresh activity")
+			}
+			if !session.updateKeepAlive(now.Add(2 * time.Second)) {
+				t.Fatal("session closed at the old idle deadline")
+			}
+		})
+	}
+}
+
 func TestKeepAliveProbeInvalidInputAndDisabledInputDoNotExtendActivity(t *testing.T) {
 	session := newKeepAliveTestSession(t)
 	session.SetKeepAlive(true, 19*time.Second, 40*time.Second, keepAliveBothSend)

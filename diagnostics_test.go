@@ -170,11 +170,12 @@ func TestDiagnosticListenerMismatchAndShortPacket(t *testing.T) {
 	}
 }
 func TestDiagnosticKeepAliveTimeoutAndCloseOnce(t *testing.T) {
+	const idle = 40 * time.Second
 	h := &diagnosticRecorder{enabled: true}
 	s := newKeepAliveTestSession(t)
 	s.diagnostics = newDiagnosticState(h)
 	now := time.Now()
-	s.SetKeepAlive(true, time.Second, 40*time.Second, keepAliveBothSend)
+	s.SetKeepAlive(true, time.Second, idle, keepAliveBothSend)
 	s.kcp.lastest_active = now.Add(-20 * time.Second)
 	s.keepAliveLastSent = now.Add(-2 * time.Second)
 	if !s.updateKeepAlive(now) || h.count("keepalive_probe_scheduled") != 1 {
@@ -189,7 +190,7 @@ func TestDiagnosticKeepAliveTimeoutAndCloseOnce(t *testing.T) {
 	if h.count("input_error") != 1 {
 		t.Fatal("expected the second input_error to be rate-limited")
 	}
-	if s.updateKeepAlive(now.Add(21 * time.Second)) {
+	if s.updateKeepAlive(after.Add(idle + time.Second)) {
 		t.Fatal("expected idle close")
 	}
 	_ = s.Close()

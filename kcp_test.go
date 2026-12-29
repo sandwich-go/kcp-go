@@ -12,6 +12,32 @@ import (
 
 const repeat = 16
 
+func TestInputSegmentAccounting(t *testing.T) {
+	valid := append(diagnosticData(1, 0), diagnosticData(1, 1)...)
+	invalid := keepAlivePacket(2, IKCP_CMD_ACK)
+	for _, test := range []struct {
+		name     string
+		packet   []byte
+		code     int
+		segments uint64
+	}{
+		{name: "complete", packet: valid, segments: 2},
+		{name: "invalid first segment", packet: invalid, code: -1},
+		{name: "invalid after two segments", packet: append(valid, invalid...), code: -1, segments: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			k := NewKCP(1, func([]byte, int) {})
+			before := DefaultSnmp.Copy().InSegs
+			if got := k.Input(test.packet, true, false); got != test.code {
+				t.Fatalf("Input = %d, want %d", got, test.code)
+			}
+			if got := DefaultSnmp.Copy().InSegs - before; got != test.segments {
+				t.Fatalf("InSegs increased by %d, want %d", got, test.segments)
+			}
+		})
+	}
+}
+
 func TestLossyConn1(t *testing.T) {
 	t.Log("testing loss rate 10%, rtt 200ms")
 	t.Log("testing link with nodelay parameters:1 10 2 1")

@@ -140,9 +140,23 @@ func (s *UDPSession) diagnosticInput(data []byte, regular bool) int {
 		}
 	}
 	if r, ok := s.diagnostics.prepare(reason); ok {
-		attrs := []slog.Attr{slog.Int("input_result", result.code), slog.Int("packet_bytes", len(data)), slog.Bool("regular", regular)}
+		// Reserve space for the base fields, first header and failure details.
+		attrs := make([]slog.Attr, 0, 3+7+4)
+		attrs = append(attrs,
+			slog.Int("input_result", result.code),
+			slog.Int("packet_bytes", len(data)),
+			slog.Bool("regular", regular),
+		)
 		if len(data) >= IKCP_OVERHEAD {
-			attrs = append(attrs, slog.Uint64("packet_conv", uint64(binary.LittleEndian.Uint32(data))), slog.Uint64("sn", uint64(binary.LittleEndian.Uint32(data[12:]))), slog.Uint64("una", uint64(binary.LittleEndian.Uint32(data[16:]))), slog.Int("cmd", int(data[4])), slog.Int("frg", int(data[5])), slog.Int("packet_wnd", int(binary.LittleEndian.Uint16(data[6:]))), slog.Uint64("declared_body_bytes", uint64(binary.LittleEndian.Uint32(data[20:]))))
+			attrs = append(attrs,
+				slog.Uint64("packet_conv", uint64(binary.LittleEndian.Uint32(data))),
+				slog.Uint64("sn", uint64(binary.LittleEndian.Uint32(data[12:]))),
+				slog.Uint64("una", uint64(binary.LittleEndian.Uint32(data[16:]))),
+				slog.Int("cmd", int(data[4])),
+				slog.Int("frg", int(data[5])),
+				slog.Int("packet_wnd", int(binary.LittleEndian.Uint16(data[6:]))),
+				slog.Uint64("declared_body_bytes", uint64(binary.LittleEndian.Uint32(data[20:]))),
+			)
 		}
 		if result.code != 0 {
 			attrs = append(attrs,
